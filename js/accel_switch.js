@@ -9,9 +9,13 @@
  *           滑块会跟着顶栏一起缩小/位移，从鼠标底下跑掉。
  * 快照：保存工作流时记录 [后端 + 所有节点参数(含图像) + 画布布局] 到**服务端**
  *       user/AccelSwitch/snapshots.json；跨浏览器 / 清缓存不丢。
- *       画布布局 = 每个节点的 pos/size/order + 全部连线（两端用「类型#序号」身份键、
- *       插槽按名字匹配），恢复时先断开快照覆盖范围内的连线再按快照重建 ——
- *       保存时没接的线，恢复后也还是没接；位置/大小一起回到保存那一刻。
+ *       画布布局 = 每个节点的 pos/size/order + 全部连线（两端同时记节点 id 和「类型#序号」
+ *       身份键、插槽按名字匹配）+ 每个分组框的位置/大小；匹配节点时优先用节点 id
+ *       （布局插件挪动/对齐节点后「类型#序号」会重排，只按序号会把位置系错节点）。
+ *       恢复时先断开快照覆盖范围内的连线再按快照重建 —— 保存时没接的线，恢复后
+ *       也还是没接；位置/大小/分组框一起回到保存那一刻。
+ *       注意：新版前端的 node.pos/size 是 Float64Array 视图，Array.isArray() 为 false，
+ *       一律走 numPair()/numRect() 读，否则会当成 null 存进快照（v1.4.0 的位置丢失就是这么来的）。
  *       打开工作流自动套用保存时的后端；菜单「↺」一键恢复（参数 + 连线 + 位置，不改后端）。
  *       顶栏缩放只记录、不随恢复套用（由滑块自己控制）。
  * 模板：常用参数模板按**工作流隔离**存服务端 presets.json；菜单一键填回当前画布。
@@ -318,9 +322,47 @@ function graphNodesSerialized() {
 }
 
 /**
+ * 把坐标 / 尺寸读成 [x, y]（取整）。
+ *
+ * 新版前端（1.59）的 node.pos / node.size 是 Rectangle(Float64Array) 的 subarray，
+ * 外面又包了一层 Proxy 做「写入即提交」。这类值 **Array.isArray() 一律返回 false**，
+ * 早期版本用它做判断，结果位置/尺寸全被当成 null 存进快照 → 点恢复位置不动。
+ */
+function numPair(v) {
+  if (v == null) return null;
+  let x, y;
+  try {
+    x = Number(v[0]);
+    y = Number(v[1]);
+  } catch {
+    return null;
+  }
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return [Math.round(x), Math.round(y)];
+}
+
+/** 同 numPair，但读四个数（分组框的 x/y/w/h）。 */
+function numRect(v) {
+  if (v == null) return null;
+  let x, y, w, h;
+  try {
+    x = Number(v[0]);
+    y = Number(v[1]);
+    w = Number(v[2]);
+    h = Number(v[3]);
+  } catch {
+    return null;
+  }
+  if (![x, y, w, h].every((n) => Number.isFinite(n))) return null;
+  return [Math.round(x), Math.round(y), Math.round(w), Math.round(h)];
+}
+
+/**
  * 给一个序列化节点算「身份键」：类型 + 同类型内的稳定序号（按画布坐标排序）。
- * 数字 id 只在工作流内唯一，换工作流/编辑后会重用，绝不能作为跨快照的匹配键。
- * 这里用 type + 坐标作为身份；recover 时按同样规则重建，保证一一对应。
+ *
+ * 注意：序号是按坐标排出来的，所以只要节点被移动过（比如用 Majordomo 之类的
+ * 布局插件对齐），同一个物理节点的序号就会变。因此**它只能当兜底键**，
+ * 正式匹配优先用节点 id（id 存在工作流文件里，移动节点不会变）。
  */
 function nodeIdentity(nodes) {
   // 按 type 分组，组内按坐标排序（左上→右下），分配序号
@@ -339,6 +381,65 @@ function nodeIdentity(nodes) {
     index.set(n.id, t + '#' + seq);
   }
   return index;
+}
+
+/**
+ * 快照条目 → 当前画布节点（一一对应，绝不重复占用同一个节点）。
+ *
+ * 匹配顺序：
+ *   1. **节点 id**：id 写在 工作流文件里，移动/对齐节点不会变，最可靠；
+ *   2. **类型#序号**：旧快照只有 identity 时兜底（序号按坐标排，移动过会错位）；
+ *   3. **同类型 + 同标题 且唯一**：改了 id（删了重贴）时的补救。
+ * 全程要求节点类型一致，类型对不上一律不匹配。
+ *
+ * @param {Array} liveNodes 当前画布节点
+ * @param {Array} items 快照条目（带 id / identity / type，可选 title）
+ * @returns {Map<object, any>} 以「快照条目对象」为键
+ */
+function matchSnapshotNodes(liveNodes, items) {
+  const out = new Map();
+  const used = new Set();
+  const sameType = (n, it) => n && String(n.type) === String(it.type);
+  const byId = new Map();
+  for (const n of liveNodes) byId.set(String(n.id), n);
+  const liveIdentities = nodeIdentity(liveNodes);
+  const byIdent = new Map();
+  for (const n of liveNodes) {
+    const k = liveIdentities.get(n.id);
+    if (k && !byIdent.has(k)) byIdent.set(k, n);
+  }
+
+  // 1) 节点 id
+  for (const it of (items || [])) {
+    if (it?.id === undefined || it?.id === null) continue;
+    const n = byId.get(String(it.id));
+    if (sameType(n, it) && !used.has(n.id)) {
+      out.set(it, n);
+      used.add(n.id);
+    }
+  }
+  // 2) 类型#序号（旧快照 / id 变了的兜底）
+  for (const it of (items || [])) {
+    if (!it || out.has(it)) continue;
+    if (!it.identity) continue;
+    const n = byIdent.get(it.identity);
+    if (sameType(n, it) && !used.has(n.id)) {
+      out.set(it, n);
+      used.add(n.id);
+    }
+  }
+  // 3) 同类型 + 同标题（唯一才算数，避免同名多个乱套）
+  for (const it of (items || [])) {
+    if (!it || out.has(it)) continue;
+    if (!it.title) continue;
+    const cands = liveNodes.filter((n) => sameType(n, it)
+      && String(n.title || '') === String(it.title) && !used.has(n.id));
+    if (cands.length === 1) {
+      out.set(it, cands[0]);
+      used.add(cands[0].id);
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- 画布布局（连线 + 位置）
@@ -366,10 +467,11 @@ function captureLayout() {
       const identity = ids.get(n.id);
       if (!identity) continue;
       items.push({
+        id: n.id,
         identity,
         type: String(n.type || ""),
-        pos: Array.isArray(n.pos) ? [Math.round(n.pos[0]), Math.round(n.pos[1])] : null,
-        size: Array.isArray(n.size) ? [Math.round(n.size[0]), Math.round(n.size[1])] : null,
+        pos: numPair(n.pos),
+        size: numPair(n.size),
         order: Number(n.order) || 0,
       });
     }
@@ -387,16 +489,56 @@ function captureLayout() {
       if (!a || !b) continue;
       const os = Number(l.origin_slot ?? 0), ts = Number(l.target_slot ?? 0);
       links.push({
-        from: ids.get(on), from_slot: os, from_name: a.outputs?.[os]?.name ?? null,
-        to: ids.get(tn), to_slot: ts, to_name: b.inputs?.[ts]?.name ?? null,
+        from: ids.get(on), from_id: on, from_slot: os, from_name: a.outputs?.[os]?.name ?? null,
+        to: ids.get(tn), to_id: tn, to_slot: ts, to_name: b.inputs?.[ts]?.name ?? null,
         type: l.type ?? a.outputs?.[os]?.type ?? null,
       });
     }
-    return { capturedAt: Date.now(), nodes: items, links };
+    // 分组框：Majordomo 这类布局插件挪节点时通常连分组框一起挪，不记就没法还原
+    const groups = [];
+    try {
+      const rawGroups = Array.isArray(graph.groups) ? graph.groups
+        : (Array.isArray(graph._groups) ? graph._groups : []);
+      for (const g of rawGroups) {
+        if (!g) continue;
+        const box = numRect(typeof g.getBounding === "function" ? g.getBounding() : g.bounding);
+        if (!box) continue;
+        groups.push({ id: g.id, title: g.title, bounding: box });
+      }
+    } catch { /* 分组读不到不影响节点/连线 */ }
+    return { capturedAt: Date.now(), nodes: items, links, groups };
   } catch (e) {
     warn("采集画布布局失败:", e.message || e);
     return null;
   }
+}
+
+/**
+ * 恢复前修补 layout（只在内存里修，不回写服务端）。
+ *
+ * v1.4.0 的 js 用 Array.isArray 判断 pos/size，而新版前端的 pos 是 Float64Array 视图，
+ * 结果 layout 里 pos/size 全被存成 null、也没有 id。参数快照的 nodes 条目一直带着
+ * id 和 pos，直接拿来补；下次 Ctrl+S 会用新格式重存。
+ */
+function normalizeLayout(snap) {
+  const lay = snap?.layout;
+  if (!lay || !Array.isArray(lay.nodes)) return lay;
+  const byIdent = new Map();
+  for (const it of (snap.nodes || [])) {
+    if (it && it.identity) byIdent.set(it.identity, it);
+  }
+  const ident2id = new Map();
+  for (const it of lay.nodes) {
+    const src = byIdent.get(it.identity);
+    if (it.id == null && src && src.id != null) it.id = src.id;
+    if (!it.pos && src) it.pos = numPair(src.pos);
+    if (it.id != null) ident2id.set(it.identity, it.id);
+  }
+  for (const l of (lay.links || [])) {
+    if (l.from_id == null && ident2id.has(l.from)) l.from_id = ident2id.get(l.from);
+    if (l.to_id == null && ident2id.has(l.to)) l.to_id = ident2id.get(l.to);
+  }
+  return lay;
 }
 
 /** 按名字找一个插槽的索引，找不到再用快照里的索引兜底。 */
@@ -426,19 +568,33 @@ function applyCanvasLayout(layout) {
   const graph = app?.graph;
   if (!graph || !layout || !Array.isArray(layout.nodes)) return null;
   const nodes = Array.isArray(graph.nodes) ? graph.nodes.slice() : [];
-  const ids = nodeIdentity(nodes);
-  const byIdentity = new Map();
-  for (const n of nodes) {
-    const k = ids.get(n.id);
-    if (k && !byIdentity.has(k)) byIdentity.set(k, n);
+  // 快照条目 → 当前节点：**优先按节点 id 匹配**。
+  // 「类型#序号」是按坐标排出来的，用 Majordomo 之类的布局插件对齐/挪动之后就重排了，
+  // 只按序号匹配会把位置和连线套到同类型的另一个节点上（看起来就是"恢复不到位"）。
+  const matched = matchSnapshotNodes(nodes, layout.nodes);
+  const byLayoutKey = new Map(); // 快照里的 identity → 当前节点（连线两端用它解析）
+  const coveredIds = new Set();  // 快照覆盖到的当前节点 id
+  for (const it of layout.nodes) {
+    const n = matched.get(it);
+    if (!n) continue;
+    if (it.identity && !byLayoutKey.has(it.identity)) byLayoutKey.set(it.identity, n);
+    coveredIds.add(n.id);
   }
+  const byId = new Map();
+  for (const n of nodes) byId.set(String(n.id), n);
+  const endOf = (l, side) => {
+    const rawId = side === "from" ? l.from_id : l.to_id;
+    if (rawId !== undefined && rawId !== null) {
+      const hit = byId.get(String(rawId));
+      if (hit) return hit;
+    }
+    return byLayoutKey.get(side === "from" ? l.from : l.to) || null;
+  };
   const stat = {
     placed: 0, missing: 0, kept: 0,
     linksTotal: (layout.links || []).length,
     linksOk: 0, linksFail: 0, linksMissing: 0,
   };
-  // 快照覆盖的节点身份集合
-  const covered = new Set((layout.nodes || []).map((it) => it.identity));
 
   // 1) 只断开「两端都在快照里」的连线；新节点参与的线留着
   try {
@@ -446,10 +602,9 @@ function applyCanvasLayout(layout) {
       ? [...graph.links.values()]
       : Object.values(graph.links || {});
     for (const l of raw) {
-      const fromId = ids.get(l?.origin_id ?? l?.origin_node);
-      const toId = ids.get(l?.target_id ?? l?.target_node);
-      if (!fromId || !toId) continue;
-      if (!covered.has(fromId) || !covered.has(toId)) { stat.kept++; continue; }
+      const on = l?.origin_id ?? l?.origin_node;
+      const tn = l?.target_id ?? l?.target_node;
+      if (!coveredIds.has(on) || !coveredIds.has(tn)) { stat.kept++; continue; }
       try { graph.removeLink?.(l?.id ?? l); } catch { /* 单条失败忽略 */ }
     }
   } catch (e) {
@@ -458,8 +613,7 @@ function applyCanvasLayout(layout) {
   // 兜底：覆盖范围内、link 已经不在 graph.links 里但槽位还留着的残渣，清掉。
   // 注意不能无脑断——保存后新增节点接进来的线是要保留的。
   for (const n of nodes) {
-    const ident = ids.get(n.id);
-    if (!ident || !covered.has(ident)) continue;
+    if (!coveredIds.has(n.id)) continue;
     const ins = Array.isArray(n.inputs) ? n.inputs : [];
     for (let i = 0; i < ins.length; i++) {
       const lid = ins[i]?.link;
@@ -474,7 +628,7 @@ function applyCanvasLayout(layout) {
 
   // 2) 按 layout 重建连线
   for (const l of (layout.links || [])) {
-    const a = byIdentity.get(l.from), b = byIdentity.get(l.to);
+    const a = endOf(l, "from"), b = endOf(l, "to");
     if (!a || !b) { stat.linksMissing++; continue; }
     const oi = slotIndexByName(a.outputs, l.from_name, l.from_slot);
     const ii = slotIndexByName(b.inputs, l.to_name, l.to_slot);
@@ -492,17 +646,45 @@ function applyCanvasLayout(layout) {
 
   // 3) 位置 / 大小 / 层级
   for (const it of (layout.nodes || [])) {
-    const n = byIdentity.get(it.identity);
+    const n = matched.get(it);
     if (!n) { stat.missing++; continue; }
     try {
-      if (Array.isArray(it.pos)) n.pos = [it.pos[0], it.pos[1]];
-      if (Array.isArray(it.size) && Array.isArray(n.size)) n.size = [it.size[0], it.size[1]];
+      const pos = numPair(it.pos);
+      const size = numPair(it.size);
+      if (pos) n.pos = [pos[0], pos[1]];
+      if (size && n.size != null) n.size = [size[0], size[1]];
       if (Number.isFinite(it.order)) n.order = it.order;
       stat.placed++;
     } catch { /* 单节点失败忽略 */ }
   }
 
+  // 4) 分组框（布局插件对齐时分组框也会被拖动，不还原画布就还是错位的）
+  if (Array.isArray(layout.groups) && layout.groups.length) {
+    const rawGroups = Array.isArray(graph.groups) ? graph.groups
+      : (Array.isArray(graph._groups) ? graph._groups : []);
+    const byGid = new Map();
+    for (const g of rawGroups) byGid.set(String(g?.id), g);
+    const usedG = new Set();
+    for (const it of layout.groups) {
+      let g = (it?.id !== undefined && it?.id !== null) ? byGid.get(String(it.id)) : null;
+      if (g && usedG.has(g)) g = null;
+      if (!g && it?.title) {
+        const cands = rawGroups.filter((x) => x && !usedG.has(x)
+          && String(x.title || "") === String(it.title));
+        if (cands.length === 1) g = cands[0];
+      }
+      const box = numRect(it?.bounding);
+      if (!g || !box) continue;
+      usedG.add(g);
+      try {
+        if (typeof g.setBounds === "function") g.setBounds(box[0], box[1], box[2], box[3]);
+        else { g.pos = [box[0], box[1]]; g.size = [box[2], box[3]]; }
+      } catch { /* 单个分组失败忽略 */ }
+    }
+  }
+
   try { graph.setDirtyCanvas?.(true, true); } catch { /* 忽略 */ }
+  try { app?.canvas?.setDirty?.(true, true); } catch { /* 忽略 */ }
   return stat;
 }
 
@@ -1204,14 +1386,6 @@ async function applySnapshotSettings(snap, withNodes = true, expectFile = null) 
     try {
       const graph = app.graph;
       const liveNodes = Array.isArray(graph?.nodes) ? graph.nodes.slice() : [];
-      // 用相同规则给「当前画布」的节点算身份键
-      const liveIdentities = nodeIdentity(liveNodes);
-      const byIdentity = new Map();
-      for (const n of liveNodes) {
-        const key = liveIdentities.get(n.id);
-        if (key && !byIdentity.has(key)) byIdentity.set(key, n);
-      }
-
       // 分组控制节点放最后恢复：这样它 onConfigure 时，其它节点的 mode 已经还原完，
       // 它推导出的"每组开关状态"才和画布一致，不会一恢复就变成"混合/失效"。
       const snapItems = (snap.nodes || []).slice();
@@ -1219,30 +1393,23 @@ async function applySnapshotSettings(snap, withNodes = true, expectFile = null) 
         ...snapItems.filter((it) => !isGroupControllerNode(null, it)),
         ...snapItems.filter((it) => isGroupControllerNode(null, it)),
       ];
+      // 快照条目 → 当前节点：优先按节点 id 匹配。
+      // 旧的「类型#序号」是按坐标排的，节点被 Majordomo 之类布局插件对齐/挪动后
+      // 序号会重排，参数就会被写到同类型的另一个节点上。
+      const matchedNode = matchSnapshotNodes(liveNodes, orderedItems);
 
       for (const item of orderedItems) {
-        // 1) 只按类型身份匹配；快照没 identity 就用 type 退化匹配
         const key = item.identity || String(item.type || '');
-        let node = byIdentity.get(key);
+        const node = matchedNode.get(item);
         if (!node) {
-          // 退化：旧快照无 identity 时，找同 type 的第一个未被占用节点
-          node = liveNodes.find((n) => String(n.type) === String(item.type)
-            && !skipped.includes('used:' + n.id));
-        }
-        if (!node) {
-          skipped.push(String(item.type || '?') + '(当前画布无此类型)');
+          skipped.push(String(item.type || '?') + '(当前画布无此节点)');
           continue;
         }
-        // 2) 铁律：类型必须一致，否则绝不套值（防张冠李戴）
+        // 铁律：类型必须一致，否则绝不套值（防张冠李戴）
         if (String(node.type) !== String(item.type)) {
           skipped.push('#' + item.id + '(类型不符:' + item.type + '≠' + node.type + ')');
           continue;
         }
-        if (skipped.includes('used:' + node.id)) {
-          skipped.push(String(item.type) + '(重复实例)');
-          continue;
-        }
-        skipped.push('used:' + node.id);
 
         try {
           // 用 LiteGraph 官方 node.configure() 恢复全部参数——这是 1.59 前端
@@ -1420,7 +1587,7 @@ async function restoreSnapshot() {
   // 重建插槽，刚接好的线就会被冲掉。
   let layoutStat = null;
   if (snap.layout) {
-    layoutStat = applyCanvasLayout(snap.layout);
+    layoutStat = applyCanvasLayout(normalizeLayout(snap));
   }
 
   flashNotice("✓ 已恢复", true);
@@ -2041,14 +2208,14 @@ async function savePreset(name) {
     const key = ids.get(n.id);
     if (!key) continue;
     // 旁通(4) / 忽略(2) / 正常(0) 全部记下来，套用模板时连状态一起还原
-    modes.push({ type: String(n.type || ""), identity: key, mode: Number(n.mode) || 0 });
+    modes.push({ id: n.id, type: String(n.type || ""), identity: key, mode: Number(n.mode) || 0 });
     for (const w of (Array.isArray(n.widgets) ? n.widgets : [])) {
       if (!isPresetWidget(w)) continue;
       let v;
       try { v = clone(w.value); } catch { continue; }
       if (v === undefined || v === null) continue;
       try { if (JSON.stringify(v).length > 20000) continue; } catch { continue; }
-      values.push({ type: String(n.type || ""), identity: key, widget: w.name, value: v });
+      values.push({ id: n.id, type: String(n.type || ""), identity: key, widget: w.name, value: v });
     }
   }
   if (!values.length && !modes.length) { flashNotice("画布上没有可保存的参数", false); return; }
@@ -2073,16 +2240,13 @@ async function applyPreset(name) {
   const p = presets[name];
   if (!p) { flashNotice("模板不存在", false); return; }
   const nodes = Array.isArray(app.graph?.nodes) ? app.graph.nodes.slice() : [];
-  const ids = nodeIdentity(nodes);
-  const byIdentity = new Map();
-  for (const n of nodes) {
-    const k = ids.get(n.id);
-    if (k && !byIdentity.has(k)) byIdentity.set(k, n);
-  }
+  // 条目 → 节点：id 优先（布局插件挪动节点后「类型#序号」会错位），identity 兜底
+  const valueNode = matchSnapshotNodes(nodes, p.values || []);
+  const modeNode = matchSnapshotNodes(nodes, p.modes || []);
   let applied = 0;
   const skipped = [];
   for (const item of (p.values || [])) {
-    const node = byIdentity.get(item.identity);
+    const node = valueNode.get(item);
     if (!node) { skipped.push(String(item.type || "?") + "#" + item.identity + "(无此节点)"); continue; }
     if (String(node.type) !== String(item.type)) { skipped.push(item.widget + "(类型不符)"); continue; }
     const w = (Array.isArray(node.widgets) ? node.widgets : []).find((x) => x?.name === item.widget);
@@ -2101,7 +2265,7 @@ async function applyPreset(name) {
   let modeApplied = 0;
   const modeSkipped = [];
   for (const item of (Array.isArray(p.modes) ? p.modes : [])) {
-    const node = byIdentity.get(item.identity);
+    const node = modeNode.get(item);
     if (!node) { modeSkipped.push(String(item.type || "?") + "#" + item.identity + "(无此节点)"); continue; }
     if (String(node.type) !== String(item.type)) { modeSkipped.push(String(item.type) + "(类型不符)"); continue; }
     try {
