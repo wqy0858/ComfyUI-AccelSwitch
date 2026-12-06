@@ -27,9 +27,8 @@
  *       用于把这类节点显式置空（原生节点没有空选项）；选「无」会顺带清掉残留画面。
  *       Ctrl+Alt+A 切换后端，Ctrl+Alt+R 恢复快照。
  * 跑分：合成注意力负载测各可用后端，结果同时写入 ComfyUI 日志 + 界面弹窗。
- * 进度条：页面底部 4px 全宽条 + 底部居中「百分比 / 步数 / 节点名 / 用时」小标签
- *       + 右下角「百分比 · 实时用时」数字；只监听前端 websocket 进度事件（不轮询、
- *       不改后端）；完成绿、出错红、中断橙。
+ * 进度条：页面底部 4px 全宽条 + 底部居中「百分比 / 步数 / 节点名 / 用时」小标签；
+ *       只监听前端 websocket 进度事件（不轮询、不改后端）；完成绿、出错红、中断橙。
  * 数据接口见 custom_nodes/ComfyUI-AccelSwitch/__init__.py。
  */
 
@@ -2497,8 +2496,7 @@ async function runBenchmark(params) {
 // ---------------------------------------------------------------- 执行进度条（页面底部）
 
 /**
- * 跑工作流时在页面最底部画一条全宽进度条 + 居中的「百分比 / 步数 / 节点名」小标签，
- * 右下角另有一个紧跟状态的百分比数字。
+ * 跑工作流时在页面最底部画一条全宽进度条 + 居中的「百分比 / 步数 / 节点名」小标签。
  *
  * 为什么不用 ComfyUI 自带的：原生只在「正在执行的那个节点」上画细线，画布缩放到
  * 30% 或者节点跑到视野外就基本看不见，队列面板又得点开。这里固定在视口底部，
@@ -2512,13 +2510,16 @@ async function runBenchmark(params) {
  *   progress / progress_state  → 当前节点内部的步数（采样 12/30）
  *   execution_success / error / interrupted → 收尾（绿 / 红 / 橙）
  *
- * 百分比按**耗时**加权，不按节点个数平分：
- *   (已完成节点耗时之和 + 当前节点耗时 × 节点内步数比例) / 本次任务各节点耗时之和
- *   每个节点的耗时优先取同一工作流上次跑图的实测值（localStorage，按节点 id，
- *   移动平均），首次跑按节点类型给初值（采样器 45s / VAE 18s / 加载 6s …）。
- *   按个数平分会失真：几十个加载 / 编码节点几秒跑完，会先把条顶到 80%，
- *   真正的采样器要几分钟却只涨一点。
- *   缓存命中（execution_cached）的节点从分母里剔除；显示进度只增不减。
+ * 百分比按**预估耗时**加权，不按节点个数平分（几十个编码 / 加载节点几秒跑完，
+ * 按个数会先把条顶到 80%，真正的采样器却只涨一点）：
+ *   进度 = (已完成节点份额之和 + 当前节点份额 × 节点内完成比例) / 本次任务总份额
+ *   - 份额：同一工作流上次跑图的实测耗时（localStorage，按节点 id，移动平均），
+ *     没有历史就按节点类型给初值（采样器 45s / VAE 12s / 编码 0.4s / 加载 4s…）
+ *   - 分母固定为「总份额」，缓存命中的节点会从中扣掉：节点完成时进度不会因为
+ *     分母收缩而跳，最后一个节点跑完正好 100%
+ *   - 没有步数事件的节点（VAE / 加载 / 保存）按已跑时间线性推进，不会一直不动
+ *   - 跑超预估时份额按对数缓慢放大（最多 2.5 倍），条继续往前走而不是僵在某个值
+ *   - 显示层限速：每秒最多前进 4 个点、且只增不减，估算偏差都被摊平
  *   拿不到节点清单（任务从别的页面提交）时，退回只显示当前节点内部进度。
  */
 
@@ -2575,13 +2576,13 @@ function scheduleCostFlush() {
  */
 const TYPE_COST_RULES = [
   [/sampler|ksampler|sampling|guider|sigmas/i, 45000],
-  [/vae.*decode|vae.*encode/i, 18000],
+  [/vae.*decode|vae.*encode/i, 12000],
   [/video|animated|gif|ffmpeg|mux/i, 12000],
-  [/checkpoint|unet|diffusion.*loader|lora|controlnet|clip.*loader|vae.*loader|gguf/i, 6000],
-  [/text.*encode|clip.*encode|t5|umt5/i, 3000],
-  [/upscale|resize|scale|crop|blur|sharpen|mask/i, 1500],
+  [/checkpoint|unet|diffusion.*loader|lora|controlnet|clip.*loader|vae.*loader|gguf/i, 4000],
+  [/text.*encode|clip.*encode|t5|umt5/i, 400],
+  [/upscale|resize|scale|crop|blur|sharpen|mask/i, 800],
 ];
-const DEFAULT_NODE_COST = 800;
+const DEFAULT_NODE_COST = 250;
 
 function typeCost(type) {
   const t = String(type || "");
@@ -2593,7 +2594,6 @@ let progEl = null;
 let progFill = null;
 let progPct = null;
 let progDetail = null;
-let progNum = null;     // 右下角百分比数字
 let progTick = null;    // 运行中每秒刷新一次用时
 let progHide = null;    // 收尾后的淡出定时器
 let progRaf = 0;
@@ -2605,13 +2605,15 @@ const prog = {
   total: 0,          // 提交时的节点数（只用于「节点 X/Y」文案）
   cached: 0,         // 命中缓存、实际不执行的节点数
   weights: new Map(),// 节点 id -> 预估耗时（ms），缓存命中的会从中删掉
-  totalW: 0,         // 本次任务预估总耗时（ms）
-  doneW: 0,          // 已完成节点的耗时之和
+  totalW: 0,         // 本次任务预估总耗时（ms，分母；缓存命中的节点会从中扣掉）
   curW: 0,           // 当前节点预估耗时
   maxRatio: 0,       // 已显示过的最大进度（只增不减，避免条往回缩）
-  startAt: 0,        // 当前节点开始时间（算真实耗时用）
+  startAt: 0,        // 当前节点开始时间（算已跑多久）
   costWf: "",        // 本次任务所属工作流（写耗时历史用）
   done: new Set(),   // 已完成节点 id
+  charged: new Map(),// 已完成节点计入的份额（节点结束那一刻的份额，保证进度连续）
+  shown: -1,         // 当前显示比例（显示层限速后的值，-1 = 尚未起步）
+  shownAt: 0,        // 上次显示层更新的时间
   seen: new Set(),   // 已开始节点 id
   nodeId: null,
   nodeName: "",
@@ -2665,15 +2667,12 @@ function ensureProgressBar() {
   const det = document.createElement("span");
   det.className = "asp-detail";
   label.append(pct, det);
-  const num = document.createElement("div");
-  num.className = "asp-num";
-  el.append(track, label, num);
+  el.append(track, label);
   (document.body || document.documentElement).appendChild(el);
   progEl = el;
   progFill = fill;
   progPct = pct;
   progDetail = det;
-  progNum = num;
   return el;
 }
 
@@ -2686,30 +2685,97 @@ function progWeightOf(id) {
   return type ? typeCost(type) : 1;
 }
 
-/** 标记节点完成，并把它的权重计入「已完成」（同一个节点只计一次）。 */
+/** 节点在「此刻」该记多少份额（含跑超预估后的放大）。 */
+function progChargeNow(k) {
+  if (!prog.weights.has(String(k))) return 0;   // 不在本次清单里（缓存命中 / 清单外的节点）不计
+  const w = progWeightOf(k);
+  const isCur = String(prog.nodeId ?? "") === String(k);
+  if (!isCur) return w;                      // 已经不在执行：按满份额记
+  const elapsed = prog.startAt ? Math.max(0, Date.now() - prog.startAt) : 0;
+  const native = prog.max > 0 ? Math.min(1, prog.value / prog.max) : 0;
+  const frac = native > 0 ? native : progCurFrac(w, elapsed, 0);
+  return Math.max(1, progCurShare(w, elapsed) * Math.max(0.02, frac));
+}
+
+/** 标记节点完成（同一个节点只计一次）。 */
 function markDone(id) {
   const k = String(id ?? "");
   if (!k || prog.done.has(k)) return;
   prog.done.add(k);
-  prog.doneW += progWeightOf(k);
+  // 按「条当时显示到哪」记账：完成瞬间进度不会回退，也不会整块跳
+  const c = progChargeNow(k);
+  const prev = prog.charged.get(k) || 0;
+  if (c > prev) prog.charged.set(k, c);
 }
 
-/** 当前整体进度 0~1（按预估耗时加权，不是按节点个数）。 */
-function progRatio() {
-  const frac = prog.max > 0 ? Math.min(1, prog.value / prog.max) : 0;
-  if (prog.totalW > 0) {
-    const cur = prog.done.has(String(prog.nodeId)) ? 0 : prog.curW * frac;
-    return Math.max(0, Math.min(1, (prog.doneW + cur) / prog.totalW));
+/** 已完成节点记入的份额之和。 */
+function progDoneSum() {
+  let s = 0;
+  for (const c of prog.charged.values()) s += c > 0 ? c : 0;
+  return s;
+}
+
+/**
+ * 当前节点该占的份额：跑超预估时按对数缓慢放大（最多 2.5 倍）。
+ * 不放大 → 采样器比预估慢时条会彻底停在那里；放大太快 → 会抢掉后面节点的位置。
+ */
+function progCurShare(w, elapsed) {
+  if (!(elapsed > 0)) return w;
+  const over = elapsed / Math.max(1, w);
+  if (over <= 1) return w;
+  return w * Math.min(2.5, 1 + 0.6 * Math.log(1 + (over - 1)));
+}
+
+/** 当前节点内部完成了多少（0~1）：有真实步数就用步数，没有就按时间线性推进。 */
+function progCurFrac(w, elapsed, native) {
+  if (native > 0) return Math.min(1, native);
+  if (!(elapsed > 0)) return 0;
+  return Math.min(0.95, elapsed / Math.max(1, w));
+}
+
+/**
+ * 目标进度 0~1：已完成的份额 + 当前节点的「份额 × 完成比例」，除以总份额。
+ *   - 已完成节点用真实耗时（拿不到才用预估），轻节点不会因为初值偏高把条顶飞；
+ *   - 当前节点超预估时份额缓慢放大，条持续前进、不会僵死。
+ */
+function progTarget() {
+  if (prog.totalW <= 0) {
+    // 拿不到节点清单（任务从别的页面 / 客户端提交）：只反映当前节点内部进度
+    return prog.max > 0 ? Math.min(0.99, prog.value / prog.max) : 0;
   }
-  // 拿不到节点清单（任务从别的页面 / 客户端提交）：只反映当前节点内部进度
-  return frac;
+  const curKey = String(prog.nodeId ?? "");
+  const curDone = prog.done.has(curKey);
+  const elapsed = prog.startAt ? Math.max(0, Date.now() - prog.startAt) : 0;
+  const w = prog.curW > 0 ? prog.curW : 1;
+  const native = prog.max > 0 ? Math.min(1, prog.value / prog.max) : 0;
+  const share = curDone ? 0 : progCurShare(w, elapsed);
+  const frac = curDone ? 0 : progCurFrac(w, elapsed, native);
+
+  const doneSum = progDoneSum();
+  const denom = prog.totalW;
+  if (denom <= 0) return 0;
+  return Math.max(0, Math.min(0.99, (doneSum + share * frac) / denom));
 }
 
-/** 对外显示的进度：运行中只增不减（缓存命中数晚到时不会让条往回缩）。 */
+/**
+ * 对外显示的进度：单调 + 限速。
+ * 任何估算误差都摊成「每秒最多走 4 个点」，所以不会再出现「停半天突然一半」；
+ * 估算落后（节点跑得比预估久很多）时保留每秒 0.12 点的微弱前进，条不会彻底僵住。
+ */
 function progRatioShown() {
-  const r = progRatio();
-  if (prog.phase !== "running") return r;
-  if (r > prog.maxRatio) prog.maxRatio = r;
+  const target = progTarget();
+  if (prog.phase !== "running" || prog.totalW <= 0) return target;
+  const now = Date.now();
+  const dt = prog.shownAt ? Math.min(2, Math.max(0, (now - prog.shownAt) / 1000)) : 1;
+  prog.shownAt = now;
+  if (prog.shown < 0) {
+    prog.shown = target;
+  } else if (target > prog.shown) {
+    prog.shown = Math.min(target, prog.shown + 0.04 * dt);
+  } else if (prog.shown > 0.05 && prog.shown < 0.99) {
+    prog.shown = Math.min(0.99, prog.shown + 0.0012 * dt);
+  }
+  if (prog.shown > prog.maxRatio) prog.maxRatio = prog.shown;
   return prog.maxRatio;
 }
 
@@ -2733,9 +2799,18 @@ function recordNodeCost(id, ms, wf) {
 /** 结算当前节点的耗时（切到下一个节点 / 任务结束时调）。 */
 function settleNodeCost() {
   if (!prog.nodeId || !prog.startAt) return;
+  const k = String(prog.nodeId);
   const ms = Date.now() - prog.startAt;
+  const est = progWeightOf(k);
   prog.startAt = 0;
-  recordNodeCost(prog.nodeId, ms, prog.costWf);
+  // 能切到下一个节点，说明这个节点已经跑完了：直接记完成，不用等 progress_state
+  prog.done.add(k);
+  if (prog.weights.has(k)) {
+    const share = progCurShare(est, ms);
+    const prev = prog.charged.get(k) || 0;
+    if (share > prev) prog.charged.set(k, share);
+  }
+  recordNodeCost(k, ms, prog.costWf);
 }
 
 /** 节点的预估耗时：优先用同一工作流上次的实测值，没有就用类型预估。 */
@@ -2786,12 +2861,6 @@ function progRender() {
   progFill.style.width = (ratio * 100).toFixed(2) + "%";
   progPct.textContent = pctText;
   progDetail.textContent = detail;
-  if (progNum) {
-    const bits = [];
-    if (prog.phase !== "idle") bits.push(Math.round(ratio * 100) + "%");
-    if (prog.phase !== "idle" && elapsed) bits.push(elapsed);
-    progNum.textContent = bits.join(" · ");
-  }
   progEl.title = prog.errText || "";
   el.classList.remove("asp-idle");
 }
@@ -2812,7 +2881,6 @@ function progHideBar() {
   progFill.style.width = "0%";
   progPct.textContent = "";
   progDetail.textContent = "";
-  if (progNum) progNum.textContent = "";
 }
 
 /** 事件是否属于本次任务（别的页面 / 已结束的任务一律忽略）。 */
@@ -2845,10 +2913,12 @@ function progOnStart(d) {
     }
   }
   prog.done.clear();
+  prog.charged.clear();
   prog.seen.clear();
-  prog.doneW = 0;
   prog.curW = 0;
   prog.maxRatio = 0;
+  prog.shown = -1;
+  prog.shownAt = 0;
   prog.startAt = 0;
   prog.nodeId = null;
   prog.nodeName = "";
@@ -3403,11 +3473,6 @@ function injectStyles() {
     "#accel-switch-progress .asp-label{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:8px;max-width:72vw;padding:2px 10px;border-radius:999px;font:11px/1.6 var(--font-sans,sans-serif);color:#fff;background:rgba(12,14,18,.78);border:1px solid rgba(255,255,255,.14);box-shadow:0 2px 10px rgba(0,0,0,.35);backdrop-filter:blur(6px);white-space:nowrap;overflow:hidden;pointer-events:none}",
     "#accel-switch-progress .asp-pct{font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:.2px;flex:none}",
     "#accel-switch-progress .asp-detail{opacity:.9;overflow:hidden;text-overflow:ellipsis}",
-    // 右下角的百分比数字：跟上进度条状态色，深色底 + 描边，任何画布配色下都能看清
-    "#accel-switch-progress .asp-num{position:absolute;right:14px;bottom:8px;font:700 12px/1.5 var(--font-sans,sans-serif);font-variant-numeric:tabular-nums;letter-spacing:.3px;color:#93c5fd;text-shadow:0 0 4px rgba(0,0,0,.85),0 1px 2px rgba(0,0,0,.9);pointer-events:none;white-space:nowrap}",
-    "#accel-switch-progress.asp-ok .asp-num{color:#4ade80}",
-    "#accel-switch-progress.asp-error .asp-num{color:#f87171}",
-    "#accel-switch-progress.asp-warn .asp-num{color:#fbbf24}",
   ].join("\n");
   (document.head || document.documentElement).appendChild(st);
 }
