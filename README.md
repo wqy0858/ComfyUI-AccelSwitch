@@ -215,7 +215,7 @@ ComfyUI 顶栏补丁，八件事：
 - 首次跑（还没有历史）按节点类型给初值：采样器 45s、VAE 解码/编码 18s、视频合成 12s、大模型 / LoRA / ControlNet 加载 6s、文本编码 3s、缩放 / 后处理 1.5s、其他 0.8s；200ms 以下的瞬时节点不记历史（噪声比信息多）
 - **只增不减**：缓存命中数（`execution_cached`）比任务开始晚一点点到，分母会因此变小，条只往前走、不会往回缩
 - 拿不到「本次提交节点清单」时（例如任务是从别的页面 / 别的客户端提交的），退回只显示**当前节点内部**的步数进度，百分比位置显示「运行中」
-- 15 分钟没有任何进度更新会自动隐藏——防浏览器休眠或后端卡死时留一条假进度挂在顶上
+- 15 分钟没有任何进度更新会自动隐藏——防浏览器休眠或后端卡死时留一条假进度挂在底下
 
 实现上只监听前端已有的 websocket 事件（`execution_start` / `execution_cached` / `executing` / `progress` / `progress_state` / `execution_success` / `execution_error` / `execution_interrupted`），**不轮询、不改后端、不改 ComfyUI 核心**；节点总数来自拦截 `POST /prompt` 的响应（`clone()` 读一份，不影响前端自己消费）。
 
