@@ -27,6 +27,9 @@
  *       用于把这类节点显式置空（原生节点没有空选项）；选「无」会顺带清掉残留画面。
  *       Ctrl+Alt+A 切换后端，Ctrl+Alt+R 恢复快照。
  * 跑分：合成注意力负载测各可用后端，结果同时写入 ComfyUI 日志 + 界面弹窗。
+ * 进度条：页面底部 4px 全宽条 + 底部居中「百分比 / 步数 / 节点名 / 用时」小标签
+ *       + 右下角「百分比 · 实时用时」数字；只监听前端 websocket 进度事件（不轮询、
+ *       不改后端）；完成绿、出错红、中断橙。
  * 数据接口见 custom_nodes/ComfyUI-AccelSwitch/__init__.py。
  */
 
@@ -823,9 +826,11 @@ function hookWorkflowSave() {
     const file = parseWorkflowFile(route);
     const prevWorkflow = currentWorkflowKey(); // 保存前的工作流标识，用于迁移模板
     const response = await original(route, init);
-    // 抓 POST /prompt：记下这次提交的完整任务，供「重跑上一个 / 复制参数」
+    // 抓 POST /prompt：记下这次提交的完整任务，供「重跑上一个 / 复制参数」；
+    // 同时把 prompt_id → 节点清单交给顶部进度条（按耗时加权算分母）
     if (method === "POST" && String(route).split("?")[0] === "/prompt" && response?.ok) {
-      captureLastJob(init);
+      const job = captureLastJob(init);
+      rememberPromptTotal(response, job);
     }
     try {
       if (!file || !response || response.ok === false) return response;
@@ -1680,25 +1685,32 @@ function promptFromHistoryItem(item) {
   return null;
 }
 
-/** 请求体里的任务记下来（供「重跑 / 复制参数」用）。 */
+/**
+ * 请求体里的任务记下来（供「重跑 / 复制参数」用）。
+ * 返回 { count, types }：节点数 + 每个节点的 class_type，供进度条按耗时加权算分母。
+ */
 function captureLastJob(init) {
   try {
     const raw = init?.body;
     let body = null;
     if (typeof raw === "string") body = JSON.parse(raw);
     else if (raw && typeof raw === "object" && !(raw instanceof Blob) && !(raw instanceof FormData)) body = raw;
-    if (!body || !looksLikePromptDict(body.prompt)) return;
+    if (!body || !looksLikePromptDict(body.prompt)) return null;
     rememberJob({
       prompt: body.prompt,
       extra_data: body.extra_data || {},
       at: Number(body.extra_data?.create_time) || Date.now(),
       source: "hook",
     });
-    log("已记录上一个任务:", Object.keys(body.prompt).length, "个节点",
-        "| 工作流:", jobWorkflowKey());
+    const ids = Object.keys(body.prompt);
+    const types = {};
+    for (const id of ids) types[id] = String(body.prompt[id]?.class_type || "");
+    log("已记录上一个任务:", ids.length, "个节点", "| 工作流:", jobWorkflowKey());
     scheduleJobRender();
+    return { count: ids.length, types };
   } catch (e) {
     warn("记录上一个任务失败:", e.message || e);
+    return null;
   }
 }
 
@@ -2482,6 +2494,523 @@ async function runBenchmark(params) {
   }
 }
 
+// ---------------------------------------------------------------- 执行进度条（页面底部）
+
+/**
+ * 跑工作流时在页面最底部画一条全宽进度条 + 居中的「百分比 / 步数 / 节点名」小标签，
+ * 右下角另有一个紧跟状态的百分比数字。
+ *
+ * 为什么不用 ComfyUI 自带的：原生只在「正在执行的那个节点」上画细线，画布缩放到
+ * 30% 或者节点跑到视野外就基本看不见，队列面板又得点开。这里固定在视口底部，
+ * 跟画布平移 / 缩放无关，余光就能看到。
+ *
+ * 数据全部来自前端已有的 websocket 事件，不轮询、不改后端：
+ *   POST /prompt 的响应        → prompt_id + 本次提交的节点数（分母）
+ *   execution_start            → 任务开始
+ *   execution_cached           → 命中缓存的节点，从分母里扣掉
+ *   executing                  → 当前执行到哪个节点（取标题显示）
+ *   progress / progress_state  → 当前节点内部的步数（采样 12/30）
+ *   execution_success / error / interrupted → 收尾（绿 / 红 / 橙）
+ *
+ * 百分比按**耗时**加权，不按节点个数平分：
+ *   (已完成节点耗时之和 + 当前节点耗时 × 节点内步数比例) / 本次任务各节点耗时之和
+ *   每个节点的耗时优先取同一工作流上次跑图的实测值（localStorage，按节点 id，
+ *   移动平均），首次跑按节点类型给初值（采样器 45s / VAE 18s / 加载 6s …）。
+ *   按个数平分会失真：几十个加载 / 编码节点几秒跑完，会先把条顶到 80%，
+ *   真正的采样器要几分钟却只涨一点。
+ *   缓存命中（execution_cached）的节点从分母里剔除；显示进度只增不减。
+ *   拿不到节点清单（任务从别的页面提交）时，退回只显示当前节点内部进度。
+ */
+
+/**
+ * 本次任务的节点清单：prompt_id -> { count, types: {节点 id: class_type} }
+ * 用来按「预估耗时」给每个节点分权重——不能按节点个数等权：一堆加载 / 编码节点
+ * 几秒钟就跑完，会先把进度条顶到 80%，真正的采样器（几分钟）反而只涨一点。
+ */
+const PROMPT_JOBS = new Map();
+const PROMPT_JOB_LIMIT = 40;   // 只记最近 40 个任务，避免长跑一天内存堆积
+
+/** 节点耗时历史：按工作流存「节点 id → 毫秒」，下次同一个工作流直接拿它当权重。 */
+const NODE_COST_KEY = "Comfy.AccelSwitch.NodeCosts";
+const NODE_COST_WORKFLOWS = 10;
+const NODE_COST_PER_WORKFLOW = 120;
+const NODE_COST_MIN_MS = 200;  // 200ms 以下的瞬时节点不记（噪声比信息多）
+
+let _costCache = null;
+let _costDirty = false;
+let _costTimer = null;
+
+function costStore() {
+  if (_costCache) return _costCache;
+  try {
+    const v = JSON.parse(window.localStorage.getItem(NODE_COST_KEY) || "{}");
+    _costCache = (v && typeof v === "object") ? v : {};
+  } catch {
+    _costCache = {};
+  }
+  return _costCache;
+}
+
+function flushCosts() {
+  if (!_costDirty) return;
+  _costDirty = false;
+  try {
+    const store = costStore();
+    const keys = Object.keys(store);
+    while (keys.length > NODE_COST_WORKFLOWS) delete store[keys.shift()];
+    window.localStorage.setItem(NODE_COST_KEY, JSON.stringify(store));
+  } catch {
+    /* 配额满 / 隐私模式：只影响预估精度，不影响功能 */
+  }
+}
+
+function scheduleCostFlush() {
+  if (_costTimer) return;
+  _costTimer = setTimeout(() => { _costTimer = null; flushCosts(); }, 2000);
+}
+
+/**
+ * 首跑没有历史时按节点类型给个预估耗时（毫秒）。
+ * 顺序有讲究：先匹配采样器，免得被后面的通用规则抢走。
+ */
+const TYPE_COST_RULES = [
+  [/sampler|ksampler|sampling|guider|sigmas/i, 45000],
+  [/vae.*decode|vae.*encode/i, 18000],
+  [/video|animated|gif|ffmpeg|mux/i, 12000],
+  [/checkpoint|unet|diffusion.*loader|lora|controlnet|clip.*loader|vae.*loader|gguf/i, 6000],
+  [/text.*encode|clip.*encode|t5|umt5/i, 3000],
+  [/upscale|resize|scale|crop|blur|sharpen|mask/i, 1500],
+];
+const DEFAULT_NODE_COST = 800;
+
+function typeCost(type) {
+  const t = String(type || "");
+  for (const [re, ms] of TYPE_COST_RULES) if (re.test(t)) return ms;
+  return DEFAULT_NODE_COST;
+}
+
+let progEl = null;
+let progFill = null;
+let progPct = null;
+let progDetail = null;
+let progNum = null;     // 右下角百分比数字
+let progTick = null;    // 运行中每秒刷新一次用时
+let progHide = null;    // 收尾后的淡出定时器
+let progRaf = 0;
+let progressHooked = false;
+
+const prog = {
+  phase: "idle",     // idle | running | ok | error | interrupted
+  promptId: null,
+  total: 0,          // 提交时的节点数（只用于「节点 X/Y」文案）
+  cached: 0,         // 命中缓存、实际不执行的节点数
+  weights: new Map(),// 节点 id -> 预估耗时（ms），缓存命中的会从中删掉
+  totalW: 0,         // 本次任务预估总耗时（ms）
+  doneW: 0,          // 已完成节点的耗时之和
+  curW: 0,           // 当前节点预估耗时
+  maxRatio: 0,       // 已显示过的最大进度（只增不减，避免条往回缩）
+  startAt: 0,        // 当前节点开始时间（算真实耗时用）
+  costWf: "",        // 本次任务所属工作流（写耗时历史用）
+  done: new Set(),   // 已完成节点 id
+  seen: new Set(),   // 已开始节点 id
+  nodeId: null,
+  nodeName: "",
+  value: 0,
+  max: 0,
+  t0: 0,
+  lastAt: 0,
+  errText: "",
+};
+
+/** 把秒数格式化成 12s / 1m07s。 */
+function fmtDur(ms) {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return m ? m + "m" + String(s).padStart(2, "0") + "s" : s + "s";
+}
+
+/** 节点 id → 显示名（「标题 · 类型」，没有标题就只用类型）。 */
+function progNodeName(id) {
+  const raw = String(id ?? "");
+  if (!raw) return "";
+  try {
+    const num = Number(raw);
+    const n = app.graph?.getNodeById?.(Number.isFinite(num) ? num : raw);
+    if (!n) return "";
+    const title = String(n.title || "").trim();
+    const type = String(n.type || "").trim();
+    if (title && type && title !== type) return title + " · " + type;
+    return title || type;
+  } catch {
+    return "";
+  }
+}
+
+/** 懒创建进度条 DOM（挂 body，fixed 定位，不受顶栏 CSS zoom 影响）。 */
+function ensureProgressBar() {
+  if (progEl && progEl.isConnected) return progEl;
+  const el = document.createElement("div");
+  el.id = "accel-switch-progress";
+  el.classList.add("asp-idle");
+  const track = document.createElement("div");
+  track.className = "asp-track";
+  const fill = document.createElement("div");
+  fill.className = "asp-fill";
+  track.appendChild(fill);
+  const label = document.createElement("div");
+  label.className = "asp-label";
+  const pct = document.createElement("span");
+  pct.className = "asp-pct";
+  const det = document.createElement("span");
+  det.className = "asp-detail";
+  label.append(pct, det);
+  const num = document.createElement("div");
+  num.className = "asp-num";
+  el.append(track, label, num);
+  (document.body || document.documentElement).appendChild(el);
+  progEl = el;
+  progFill = fill;
+  progPct = pct;
+  progDetail = det;
+  progNum = num;
+  return el;
+}
+
+/** 某个节点在本次任务里的权重（预估耗时 ms）。 */
+function progWeightOf(id) {
+  const k = String(id ?? "");
+  const w = prog.weights.get(k);
+  if (w > 0) return w;
+  const type = PROMPT_JOBS.get(prog.promptId)?.types?.[k];
+  return type ? typeCost(type) : 1;
+}
+
+/** 标记节点完成，并把它的权重计入「已完成」（同一个节点只计一次）。 */
+function markDone(id) {
+  const k = String(id ?? "");
+  if (!k || prog.done.has(k)) return;
+  prog.done.add(k);
+  prog.doneW += progWeightOf(k);
+}
+
+/** 当前整体进度 0~1（按预估耗时加权，不是按节点个数）。 */
+function progRatio() {
+  const frac = prog.max > 0 ? Math.min(1, prog.value / prog.max) : 0;
+  if (prog.totalW > 0) {
+    const cur = prog.done.has(String(prog.nodeId)) ? 0 : prog.curW * frac;
+    return Math.max(0, Math.min(1, (prog.doneW + cur) / prog.totalW));
+  }
+  // 拿不到节点清单（任务从别的页面 / 客户端提交）：只反映当前节点内部进度
+  return frac;
+}
+
+/** 对外显示的进度：运行中只增不减（缓存命中数晚到时不会让条往回缩）。 */
+function progRatioShown() {
+  const r = progRatio();
+  if (prog.phase !== "running") return r;
+  if (r > prog.maxRatio) prog.maxRatio = r;
+  return prog.maxRatio;
+}
+
+/** 记下一个节点的真实耗时，写进当前工作流的历史（移动平均，最多留 10 个工作流）。 */
+function recordNodeCost(id, ms, wf) {
+  if (!id || !(ms >= NODE_COST_MIN_MS) || !wf) return;
+  const store = costStore();
+  let bucket = store[wf];
+  if (!bucket || typeof bucket !== "object") bucket = store[wf] = {};
+  const key = String(id);
+  const prev = bucket[key];
+  bucket[key] = prev && prev.ms > 0
+    ? { ms: Math.round(prev.ms * 0.6 + ms * 0.4), n: Math.min(10, (prev.n || 1) + 1) }
+    : { ms: Math.round(ms), n: 1 };
+  const keys = Object.keys(bucket);
+  if (keys.length > NODE_COST_PER_WORKFLOW) delete bucket[keys[0]];
+  _costDirty = true;
+  scheduleCostFlush();
+}
+
+/** 结算当前节点的耗时（切到下一个节点 / 任务结束时调）。 */
+function settleNodeCost() {
+  if (!prog.nodeId || !prog.startAt) return;
+  const ms = Date.now() - prog.startAt;
+  prog.startAt = 0;
+  recordNodeCost(prog.nodeId, ms, prog.costWf);
+}
+
+/** 节点的预估耗时：优先用同一工作流上次的实测值，没有就用类型预估。 */
+function nodeCost(id, type, wf) {
+  const b = costStore()[wf];
+  const v = b && b[String(id)];
+  if (v && v.ms > 0) return v.ms;
+  return typeCost(type);
+}
+
+/** 直接重绘（事件里高频调用走 progRenderSoon 合并）。 */
+function progRender() {
+  const el = ensureProgressBar();
+  el.classList.remove("asp-ok", "asp-error", "asp-warn");
+  let ratio = progRatioShown();
+  let pctText = "";
+  let detail = "";
+  const elapsed = prog.t0 ? fmtDur(Date.now() - prog.t0) : "";
+
+  if (prog.phase === "running") {
+    pctText = prog.totalW > 0 ? Math.round(ratio * 100) + "%" : "运行中";
+    if (prog.max > 0) {
+      detail = "采样 " + Math.round(prog.value) + "/" + Math.round(prog.max);
+    } else if (prog.total > 0) {
+      // 分母用「提交节点数 - 缓存命中」，别用 seen（那只是已开始的数量）
+      const n = Math.max(1, prog.total - prog.cached);
+      detail = "节点 " + Math.min(prog.done.size + 1, n) + "/" + n;
+    } else if (prog.seen.size > 0) {
+      detail = "节点 " + Math.min(prog.done.size + 1, prog.seen.size) + "/" + prog.seen.size;
+    }
+    if (prog.nodeName) detail += (detail ? " · " : "") + prog.nodeName;
+    if (elapsed) detail += (detail ? " · " : "") + elapsed;
+  } else if (prog.phase === "ok") {
+    ratio = 1;
+    pctText = "100%";
+    detail = "完成" + (elapsed ? " · " + elapsed : "");
+    el.classList.add("asp-ok");
+  } else if (prog.phase === "error") {
+    pctText = Math.round(ratio * 100) + "%";
+    detail = "出错" + (prog.nodeName ? " · " + prog.nodeName : "");
+    el.classList.add("asp-error");
+  } else if (prog.phase === "interrupted") {
+    pctText = Math.round(ratio * 100) + "%";
+    detail = "已中断" + (elapsed ? " · " + elapsed : "");
+    el.classList.add("asp-warn");
+  }
+
+  progFill.style.width = (ratio * 100).toFixed(2) + "%";
+  progPct.textContent = pctText;
+  progDetail.textContent = detail;
+  if (progNum) {
+    const bits = [];
+    if (prog.phase !== "idle") bits.push(Math.round(ratio * 100) + "%");
+    if (prog.phase !== "idle" && elapsed) bits.push(elapsed);
+    progNum.textContent = bits.join(" · ");
+  }
+  progEl.title = prog.errText || "";
+  el.classList.remove("asp-idle");
+}
+
+function progRenderSoon() {
+  if (progRaf) return;
+  progRaf = requestAnimationFrame(() => {
+    progRaf = 0;
+    try { progRender(); } catch (e) { warn("进度条重绘失败:", e?.message || e); }
+  });
+}
+
+function progHideBar() {
+  if (progTick) { clearInterval(progTick); progTick = null; }
+  if (!progEl) return;
+  progEl.classList.add("asp-idle");
+  prog.phase = "idle";
+  progFill.style.width = "0%";
+  progPct.textContent = "";
+  progDetail.textContent = "";
+  if (progNum) progNum.textContent = "";
+}
+
+/** 事件是否属于本次任务（别的页面 / 已结束的任务一律忽略）。 */
+function progMatch(d) {
+  const id = d?.prompt_id;
+  if (!id || !prog.promptId) return true;
+  return String(id) === String(prog.promptId);
+}
+
+function progOnStart(d) {
+  const id = d?.prompt_id;
+  if (!id) return;
+  if (prog.phase === "running" && String(prog.promptId) === String(id)) return;
+  if (progHide) { clearTimeout(progHide); progHide = null; }
+  settleNodeCost();           // 上一个任务没收尾就开始了下一个，先把账结掉
+  flushCosts();
+  prog.phase = "running";
+  prog.promptId = String(id);
+  const job = PROMPT_JOBS.get(prog.promptId);
+  prog.total = job?.count || 0;
+  prog.cached = 0;
+  prog.costWf = jobWorkflowKey();
+  prog.weights = new Map();
+  prog.totalW = 0;
+  if (job?.types) {
+    for (const [nid, type] of Object.entries(job.types)) {
+      const w = nodeCost(nid, type, prog.costWf);
+      prog.weights.set(String(nid), w);
+      prog.totalW += w;
+    }
+  }
+  prog.done.clear();
+  prog.seen.clear();
+  prog.doneW = 0;
+  prog.curW = 0;
+  prog.maxRatio = 0;
+  prog.startAt = 0;
+  prog.nodeId = null;
+  prog.nodeName = "";
+  prog.value = 0;
+  prog.max = 0;
+  prog.t0 = Date.now();
+  prog.lastAt = prog.t0;
+  prog.errText = "";
+  ensureProgressBar().classList.remove("asp-ok", "asp-error", "asp-warn");
+  if (progTick) clearInterval(progTick);
+  progTick = setInterval(() => {
+    if (prog.phase !== "running") return;
+    // 浏览器休眠 / 后端卡死时别让一条进度永远挂在那儿
+    if (Date.now() - prog.lastAt > 15 * 60 * 1000) { progHideBar(); return; }
+    progRender();
+  }, 1000);
+  progRender();
+}
+
+function progOnCached(d) {
+  if (prog.phase !== "running" || !progMatch(d)) return;
+  const ids = Array.isArray(d?.nodes) ? d.nodes : [];
+  prog.cached = Math.max(prog.cached, ids.length);
+  // 缓存命中的节点不会执行，把它们从分母里扣掉，免得进度永远到不了 100%
+  for (const id of ids) {
+    const key = String(id);
+    const w = prog.weights.get(key);
+    if (w > 0) {
+      prog.weights.delete(key);
+      prog.totalW = Math.max(0, prog.totalW - w);
+    }
+  }
+  prog.lastAt = Date.now();
+  progRenderSoon();
+}
+
+function progOnExecuting(d) {
+  if (prog.phase !== "running" || !progMatch(d)) return;
+  const id = d?.node ?? d?.display_node;
+  if (id === null || id === undefined || id === "") return; // null = 全部执行完
+  const key = String(id);
+  if (key === prog.nodeId && prog.startAt) { prog.lastAt = Date.now(); return; }
+  settleNodeCost();
+  prog.seen.add(key);
+  prog.nodeId = key;
+  prog.nodeName = progNodeName(key) || prog.nodeName;
+  prog.curW = progWeightOf(key);
+  prog.startAt = Date.now();
+  prog.value = 0;
+  prog.max = 0;
+  prog.lastAt = Date.now();
+  progRenderSoon();
+}
+
+function progOnProgress(d) {
+  if (prog.phase !== "running" || !progMatch(d)) return;
+  const node = d?.node ?? d?.display_node;
+  if (node !== null && node !== undefined && node !== "") {
+    const key = String(node);
+    if (key !== prog.nodeId) {
+      settleNodeCost();
+      prog.seen.add(key);
+      prog.nodeId = key;
+      prog.nodeName = progNodeName(key) || prog.nodeName;
+      prog.curW = progWeightOf(key);
+      prog.startAt = Date.now();
+    }
+  }
+  prog.value = Number(d?.value) || 0;
+  prog.max = Number(d?.max) || 0;
+  prog.lastAt = Date.now();
+  progRenderSoon();
+}
+
+function progOnState(d) {
+  if (!d?.nodes || typeof d.nodes !== "object") return;
+  if (prog.phase === "idle") {
+    progOnStart({ prompt_id: d.prompt_id });
+  }
+  if (prog.phase !== "running" || !progMatch(d)) return;
+  let running = null;
+  for (const [id, st] of Object.entries(d.nodes)) {
+    const key = String(id);
+    const state = String(st?.state || "");
+    if (state === "finished") markDone(key);
+    else if (state === "running") {
+      running = { id: key, value: Number(st?.value) || 0, max: Number(st?.max) || 0 };
+    }
+  }
+  prog.seen = new Set(Object.keys(d.nodes));
+  if (running) {
+    if (prog.nodeId !== running.id) {
+      settleNodeCost();
+      prog.startAt = Date.now();
+    }
+    prog.nodeId = running.id;
+    prog.nodeName = progNodeName(running.id) || prog.nodeName;
+    prog.curW = progWeightOf(running.id);
+    prog.value = running.value;
+    prog.max = running.max;
+  }
+  prog.lastAt = Date.now();
+  progRenderSoon();
+}
+
+function progFinish(kind, d) {
+  if (prog.phase !== "running" || !progMatch(d)) return;
+  if (kind === "error") {
+    const nodeId = d?.node_id ?? d?.node_type;
+    prog.nodeName = progNodeName(nodeId) || String(d?.node_type || prog.nodeName || "");
+    prog.errText = [d?.node_type, d?.exception_message].filter(Boolean).join(": ");
+  }
+  settleNodeCost();
+  flushCosts();
+  prog.phase = kind;
+  if (kind === "ok") prog.value = prog.max;
+  if (progTick) { clearInterval(progTick); progTick = null; }
+  progRender();
+  if (progHide) clearTimeout(progHide);
+  const hold = kind === "ok" ? 4000 : 9000;
+  progHide = setTimeout(() => { if (prog.phase === kind) progHideBar(); }, hold);
+  if (kind === "error") warn("执行出错（进度条）:", prog.errText || "(无错误信息)");
+}
+
+/** 记下 prompt_id → 本次提交的节点清单（节点 id + 类型），用来算加权分母。 */
+async function rememberPromptTotal(response, job) {
+  if (!job?.count || !response || typeof response.clone !== "function") return;
+  try {
+    const j = await response.clone().json();
+    const id = j?.prompt_id;
+    if (!id) return;
+    PROMPT_JOBS.set(String(id), job);
+    while (PROMPT_JOBS.size > PROMPT_JOB_LIMIT) {
+      PROMPT_JOBS.delete(PROMPT_JOBS.keys().next().value);
+    }
+  } catch {
+    /* 响应不是 JSON（被队列拒绝 / 空体）——进度条退回只显示当前节点进度 */
+  }
+}
+
+function hookExecutionProgress() {
+  if (progressHooked || !api || typeof api.addEventListener !== "function") return;
+  progressHooked = true;
+  const on = (ev, fn) => {
+    try {
+      api.addEventListener(ev, (e) => {
+        try { fn(e?.detail || {}); } catch (err) { warn("进度条处理失败(" + ev + "):", err?.message || err); }
+      });
+    } catch (e) {
+      warn("进度条监听失败:", ev, e?.message || e);
+    }
+  };
+  on("execution_start", progOnStart);
+  on("execution_cached", progOnCached);
+  on("executing", progOnExecuting);
+  on("progress", progOnProgress);
+  on("progress_state", progOnState);
+  on("execution_success", (d) => progFinish("ok", d));
+  on("execution_error", (d) => progFinish("error", d));
+  on("execution_interrupted", (d) => progFinish("interrupted", d));
+}
+
 // ---------------------------------------------------------------- 组件
 
 async function getComponents() {
@@ -2863,6 +3392,22 @@ function injectStyles() {
     ".accel-switch-unavailable{opacity:.4;cursor:not-allowed}",
     ".accel-switch-bench-item{font-weight:600}",
     ".accel-switch-job-item{font-weight:600}",
+    // 执行进度条：固定在视口底部，与顶栏 CSS zoom / 画布平移缩放无关
+    "#accel-switch-progress{position:fixed;bottom:0;left:0;right:0;height:4px;z-index:99990;pointer-events:none;opacity:1;transition:opacity .35s ease}",
+    "#accel-switch-progress.asp-idle{opacity:0}",
+    "#accel-switch-progress .asp-track{position:absolute;bottom:0;left:0;right:0;height:4px;background:rgba(127,127,127,.18);overflow:hidden}",
+    "#accel-switch-progress .asp-fill{position:absolute;top:0;left:0;height:100%;width:0;background:linear-gradient(90deg,#3b82f6,#22d3ee);box-shadow:0 0 8px rgba(59,130,246,.65);transition:width .18s linear,background .25s ease,box-shadow .25s ease}",
+    "#accel-switch-progress.asp-ok .asp-fill{background:linear-gradient(90deg,#1D9E75,#4ade80);box-shadow:0 0 8px rgba(29,158,117,.6)}",
+    "#accel-switch-progress.asp-error .asp-fill{background:linear-gradient(90deg,#E24B4A,#f87171);box-shadow:0 0 8px rgba(226,75,74,.6)}",
+    "#accel-switch-progress.asp-warn .asp-fill{background:linear-gradient(90deg,#e8a33d,#fbbf24);box-shadow:0 0 8px rgba(232,163,61,.6)}",
+    "#accel-switch-progress .asp-label{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:8px;max-width:72vw;padding:2px 10px;border-radius:999px;font:11px/1.6 var(--font-sans,sans-serif);color:#fff;background:rgba(12,14,18,.78);border:1px solid rgba(255,255,255,.14);box-shadow:0 2px 10px rgba(0,0,0,.35);backdrop-filter:blur(6px);white-space:nowrap;overflow:hidden;pointer-events:none}",
+    "#accel-switch-progress .asp-pct{font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:.2px;flex:none}",
+    "#accel-switch-progress .asp-detail{opacity:.9;overflow:hidden;text-overflow:ellipsis}",
+    // 右下角的百分比数字：跟上进度条状态色，深色底 + 描边，任何画布配色下都能看清
+    "#accel-switch-progress .asp-num{position:absolute;right:14px;bottom:8px;font:700 12px/1.5 var(--font-sans,sans-serif);font-variant-numeric:tabular-nums;letter-spacing:.3px;color:#93c5fd;text-shadow:0 0 4px rgba(0,0,0,.85),0 1px 2px rgba(0,0,0,.9);pointer-events:none;white-space:nowrap}",
+    "#accel-switch-progress.asp-ok .asp-num{color:#4ade80}",
+    "#accel-switch-progress.asp-error .asp-num{color:#f87171}",
+    "#accel-switch-progress.asp-warn .asp-num{color:#fbbf24}",
   ].join("\n");
   (document.head || document.documentElement).appendChild(st);
 }
@@ -2927,6 +3472,13 @@ app.registerExtension({
     hookWorkflowSave();
     setupHotkeys();
     injectStyles();
+    // 顶部执行进度条：先把 DOM 建出来（隐藏状态），再挂 websocket 进度事件
+    try {
+      ensureProgressBar();
+      hookExecutionProgress();
+    } catch (e) {
+      warn("进度条初始化失败:", e?.message || e);
+    }
     // 存量节点也补一次「无」（扩展可能晚于节点加载，如手动刷新节点定义后）
     setTimeout(() => patchAllNodeWidgets(), 300);
     setTimeout(() => patchAllNodeWidgets(), 1500);
