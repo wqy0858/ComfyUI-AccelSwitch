@@ -566,7 +566,7 @@ function slotIndexByName(slots, name, fallback) {
  *    先挤掉再按快照接回来。
  * @returns {placed, missing, linksTotal, linksOk, linksFail, linksMissing} | null
  */
-function applyCanvasLayout(layout) {
+function applyCanvasLayout(layout, idMap = null) {
   const graph = app?.graph;
   if (!graph || !layout || !Array.isArray(layout.nodes)) return null;
   const nodes = Array.isArray(graph.nodes) ? graph.nodes.slice() : [];
@@ -574,6 +574,15 @@ function applyCanvasLayout(layout) {
   // 「类型#序号」是按坐标排出来的，用 Majordomo 之类的布局插件对齐/挪动之后就重排了，
   // 只按序号匹配会把位置和连线套到同类型的另一个节点上（看起来就是"恢复不到位"）。
   const matched = matchSnapshotNodes(nodes, layout.nodes);
+  // 被删掉后重建的节点会分到新 id，按快照旧 id 匹配不上；用恢复阶段记下的
+  // 「快照 id → 实际节点」映射补齐，位置 / 大小 / 连线才能回到它身上。
+  if (idMap && idMap.size) {
+    for (const it of layout.nodes) {
+      if (matched.has(it) || it?.id == null) continue;
+      const n = idMap.get(String(it.id));
+      if (n && nodes.includes(n)) matched.set(it, n);
+    }
+  }
   const byLayoutKey = new Map(); // 快照里的 identity → 当前节点（连线两端用它解析）
   const coveredIds = new Set();  // 快照覆盖到的当前节点 id
   for (const it of layout.nodes) {
@@ -587,6 +596,9 @@ function applyCanvasLayout(layout) {
   const endOf = (l, side) => {
     const rawId = side === "from" ? l.from_id : l.to_id;
     if (rawId !== undefined && rawId !== null) {
+      // 重建的节点 id 变了：先用「快照 id → 新节点」映射认亲，再按当前 id 找
+      const rebuilt = idMap?.get(String(rawId));
+      if (rebuilt && nodes.includes(rebuilt)) return rebuilt;
       const hit = byId.get(String(rawId));
       if (hit) return hit;
     }
@@ -598,22 +610,19 @@ function applyCanvasLayout(layout) {
     linksOk: 0, linksFail: 0, linksMissing: 0,
   };
 
-  // 1) 只断开「两端都在快照里」的连线；新节点参与的线留着
+  // 1) 断开旧连线。节点集合已对齐到保存那一刻，画布上全是快照节点，
+  //    所有线都按快照重建——保存时没接的线恢复后也不接。
   try {
     const raw = (graph.links instanceof Map)
       ? [...graph.links.values()]
       : Object.values(graph.links || {});
     for (const l of raw) {
-      const on = l?.origin_id ?? l?.origin_node;
-      const tn = l?.target_id ?? l?.target_node;
-      if (!coveredIds.has(on) || !coveredIds.has(tn)) { stat.kept++; continue; }
       try { graph.removeLink?.(l?.id ?? l); } catch { /* 单条失败忽略 */ }
     }
   } catch (e) {
     warn("断开旧连线失败:", e.message || e);
   }
-  // 兜底：覆盖范围内、link 已经不在 graph.links 里但槽位还留着的残渣，清掉。
-  // 注意不能无脑断——保存后新增节点接进来的线是要保留的。
+  // 兜底：link 已经不在 graph.links 里但槽位还留着的残渣，清掉
   for (const n of nodes) {
     if (!coveredIds.has(n.id)) continue;
     const ins = Array.isArray(n.inputs) ? n.inputs : [];
@@ -1156,6 +1165,10 @@ let _nodeOutputStoreCached = null;
 const _diagPreview = { store: false, nodes: 0, loaded: 0, urls: 0, cleared: 0, outputsCleared: 0 };
 /** 上一次恢复里，有多少节点被改回「旁通/忽略」——用于提示"这是保存时的状态"。 */
 let _lastModeChanged = 0;
+// 恢复时「快照节点 id → 画布上的节点」。被删掉后重建的节点会换新 id，
+// 连线回放靠这张表认亲（否则 from_id/to_id 按旧 id 找不到重建的节点）。
+let _restoreIdMap = new Map();
+let _lastReconcile = { created: 0, removed: 0 }; // 本次恢复补回 / 清掉的节点数
 function getNodeOutputStore() {
   if (_nodeOutputStoreCached) return _nodeOutputStoreCached;
   try {
@@ -1373,6 +1386,61 @@ function isGroupControllerNode(node, item) {
  * 绝不按数字 id（id 跨工作流会撞车，导致把 A 节点的值套给 B 节点）。
  * 只恢复节点参数 / 旁通状态，不碰加速后端与顶栏缩放。
  */
+/**
+ * 把画布上的「节点集合」对齐到快照保存那一刻：
+ *  - 快照里有、现在被删掉的 → 按原类型重建，放回原坐标
+ *  - 快照里没有、保存后新加的 → 移出画布
+ * 恢复的语义是「画布完全回到保存时」，不是只把参数塞进还活着的节点。
+ *
+ * @returns {{idMap: Map, created: number, removed: number}}
+ *   idMap: 快照节点 id → 对齐后的实际节点（重建的节点 id 变了，靠它认亲）
+ */
+function reconcileCanvasNodes(snap, graph) {
+  const idMap = new Map();
+  const stat = { created: 0, removed: 0 };
+  if (!graph || !Array.isArray(graph.nodes)) return { idMap, ...stat };
+  const liveNodes = graph.nodes.slice();
+  const byId = new Map();
+  for (const n of liveNodes) byId.set(String(n.id), n);
+  const used = new Set();
+  const L = globalThis.LiteGraph;
+
+  for (const it of (snap?.nodes || [])) {
+    const key = it?.id == null ? null : String(it.id);
+    let n = key ? byId.get(key) : null;
+    // id 撞上了但类型不对 → 不当成同一个节点，重建
+    if (n && String(n.type) !== String(it.type)) n = null;
+    if (n && used.has(n)) n = null;
+    if (!n) {
+      try {
+        const type = String(it?.type || "");
+        n = (L && typeof L.createNode === "function") ? L.createNode(type) : null;
+        if (n) {
+          graph.add(n);
+          const pos = numPair(it?.pos);
+          if (pos) n.pos = [pos[0], pos[1]];
+          if (Number.isFinite(it?.order)) n.order = it.order;
+          stat.created++;
+        }
+      } catch (e) {
+        warn("重建被删节点失败:", it?.type, e.message || e);
+        n = null;
+      }
+    }
+    if (n) {
+      used.add(n);
+      if (key) idMap.set(key, n);
+    }
+  }
+  // 保存后新加的节点：移出画布，让「节点有几个 / 是哪些」和保存时一致
+  for (const n of liveNodes) {
+    if (used.has(n)) continue;
+    try { graph.remove?.(n); stat.removed++; }
+    catch (e) { warn("清除新增节点失败:", e.message || e); }
+  }
+  return { idMap, ...stat };
+}
+
 async function applySnapshotSettings(snap, withNodes = true, expectFile = null) {
   if (!snap) return 0;
   // 归属校验：只允许把「这个文件自己的快照」套到它身上。
@@ -1389,6 +1457,11 @@ async function applySnapshotSettings(snap, withNodes = true, expectFile = null) 
   if (withNodes) {
     try {
       const graph = app.graph;
+      // 先把「节点集合」对齐到保存那一刻：删掉的重建、新加的清掉。
+      // 这是恢复的语义本身——只填参数不动节点，永远补不回被删掉的节点。
+      const recon = reconcileCanvasNodes(snap, graph);
+      _restoreIdMap = recon.idMap;
+      _lastReconcile = { created: recon.created, removed: recon.removed };
       const liveNodes = Array.isArray(graph?.nodes) ? graph.nodes.slice() : [];
       // 分组控制节点放最后恢复：这样它 onConfigure 时，其它节点的 mode 已经还原完，
       // 它推导出的"每组开关状态"才和画布一致，不会一恢复就变成"混合/失效"。
@@ -1397,10 +1470,15 @@ async function applySnapshotSettings(snap, withNodes = true, expectFile = null) 
         ...snapItems.filter((it) => !isGroupControllerNode(null, it)),
         ...snapItems.filter((it) => isGroupControllerNode(null, it)),
       ];
-      // 快照条目 → 当前节点：优先按节点 id 匹配。
-      // 旧的「类型#序号」是按坐标排的，节点被 Majordomo 之类布局插件对齐/挪动后
-      // 序号会重排，参数就会被写到同类型的另一个节点上。
-      const matchedNode = matchSnapshotNodes(liveNodes, orderedItems);
+      // 对齐后按快照 id 直接取节点——重建的节点换了新 id，靠 recon.idMap 认亲。
+      // 类型#序号只是老快照（没有 id 字段）的兜底。
+      const matchedNode = new Map();
+      for (const it of orderedItems) {
+        const hit = it?.id != null ? recon.idMap.get(String(it.id)) : null;
+        if (hit) { matchedNode.set(it, hit); continue; }
+        const fallback = matchSnapshotNodes(liveNodes, [it]);
+        if (fallback.size) matchedNode.set(it, fallback.values().next().value);
+      }
 
       for (const item of orderedItems) {
         const key = item.identity || String(item.type || '');
@@ -1519,9 +1597,10 @@ async function applySnapshotSettings(snap, withNodes = true, expectFile = null) 
 }
 
 /**
- * 一键恢复：把画布还原成「当前工作流自己保存时」的样子。
+ * 一键恢复：把画布还原成「当前工作流自己保存时」的样子，一模一样。
+ *  - 节点集合：保存后删掉的重建回来、新加的清掉，节点数量和类型完全一致
  *  - 参数/旁通/图像：全部写回
- *  - 画布布局：连线（含没接的线）+ 节点位置/大小 一起还原
+ *  - 画布布局：连线（含没接的线）+ 节点位置/大小 + 已有分组框的位置/大小 一起还原
  *  - 顶栏缩放：不动（由滑块自己控制）
  *  - 加速后端：不动（由顶栏自己控制）
  */
@@ -1591,15 +1670,18 @@ async function restoreSnapshot() {
   // 重建插槽，刚接好的线就会被冲掉。
   let layoutStat = null;
   if (snap.layout) {
-    layoutStat = applyCanvasLayout(normalizeLayout(snap));
+    layoutStat = applyCanvasLayout(normalizeLayout(snap), _restoreIdMap);
   }
 
   flashNotice("✓ 已恢复", true);
   log("恢复完成:", snap.file, "| 匹配节点:", matched, "| 状态改回:", _lastModeChanged,
+      "| 重建节点:", _lastReconcile.created, "| 清掉新增:", _lastReconcile.removed,
       "| 布局:", layoutStat);
   const lines = [
     "工作流: " + snap.file,
-    "恢复节点: " + matched + " 个",
+    "恢复节点: " + matched + " 个"
+      + (_lastReconcile.created || _lastReconcile.removed
+        ? "（补回被删 " + _lastReconcile.created + " · 清掉新增 " + _lastReconcile.removed + "）" : ""),
     "保存时间: " + (snap.savedAt ? new Date(snap.savedAt).toLocaleString() : "-"),
   ];
   if (layoutStat) {
@@ -2248,17 +2330,34 @@ async function savePreset(name) {
       "| 旁通/忽略节点:", moded, "| 连线:", layout?.links?.length ?? 0);
 }
 
-/** 套用模板：按「类型 + 同类型序号 + widget 名」填值，只改参数，不碰后端/缩放/图像。 */
+/** 套用模板：把画布还原到保存模板那一刻（节点集合 + 参数 + 旁通 + 连线 + 位置），不碰后端/缩放/图像。 */
 async function applyPreset(name) {
   try { await loadPresetsFromServer(); } catch { /* 用内存里的 */ }
   const p = presets[name];
   if (!p) { flashNotice("模板不存在", false); return; }
+  // 节点集合也对齐到保存模板那一刻：删掉的重建、新加的清掉。
+  // 模板的 layout.nodes 带 id/type/pos/order，可直接当对齐依据。
+  let recon = { idMap: new Map(), created: 0, removed: 0 };
+  if (p.layout && Array.isArray(p.layout.nodes)) {
+    recon = reconcileCanvasNodes({ nodes: p.layout.nodes }, app.graph);
+  }
   const nodes = Array.isArray(app.graph?.nodes) ? app.graph.nodes.slice() : [];
-  // 条目 → 节点：id 优先（布局插件挪动节点后「类型#序号」会错位），identity 兜底。
+  // 条目 → 节点：对齐后按快照 id 直接取（重建节点换了新 id，靠 idMap 认亲）；
+  // 老模板 id 对不上时退回「类型#序号 + title」兜底。
   // allowShared=true：一个节点的多条 widget 参数（提示词/seed/…）必须都能匹配到它，
   // 否则只有第一条能填上，其余被「一一对应」去重挡掉 —— 提示词框清不掉就是这么来的。
-  const valueNode = matchSnapshotNodes(nodes, p.values || [], true);
-  const modeNode = matchSnapshotNodes(nodes, p.modes || [], true);
+  const pick = (items) => {
+    const out = new Map();
+    for (const it of (items || [])) {
+      const hit = it?.id != null ? recon.idMap.get(String(it.id)) : null;
+      if (hit) { out.set(it, hit); continue; }
+      const fb = matchSnapshotNodes(nodes, [it], true);
+      if (fb.size) out.set(it, fb.values().next().value);
+    }
+    return out;
+  };
+  const valueNode = pick(p.values || []);
+  const modeNode = pick(p.modes || []);
   let applied = 0;
   const skipped = [];
   for (const item of (p.values || [])) {
@@ -2296,11 +2395,12 @@ async function applyPreset(name) {
   // 放在参数与旁通之后——先 configure 再接线，避免节点重建插槽冲掉刚接好的线。
   let layoutStat = null;
   if (p.layout && Array.isArray(p.layout.nodes) && Array.isArray(p.layout.links)) {
-    layoutStat = applyCanvasLayout(p.layout);
+    layoutStat = applyCanvasLayout(p.layout, recon.idMap);
   }
   try { app.graph?.setDirtyCanvas?.(true, true); } catch { /* 忽略 */ }
   flashNotice("✓ 模板已套用", true);
   log("已套用参数模板:", name, "| 填入:", applied, "| 状态:", modeApplied,
+      "| 重建节点:", recon.created, "| 清掉新增:", recon.removed,
       "| 布局:", layoutStat ? layoutStat.linksOk + "/" + layoutStat.linksTotal + " 线, "
         + layoutStat.placed + " 节点位置" : "-",
       "| 跳过:", skipped.length + modeSkipped.length);
@@ -2310,6 +2410,8 @@ async function applyPreset(name) {
     "填入参数: " + applied + " 项",
     "还原旁通/忽略: " + modeApplied + " 个节点" + (moded.length
       ? "（模板里 " + moded.length + " 个非正常状态）" : ""),
+    (recon.created || recon.removed)
+      ? "节点集合: 补回被删 " + recon.created + " · 清掉新增 " + recon.removed : "",
     layoutStat ? "画布: 连线 " + layoutStat.linksOk + "/" + layoutStat.linksTotal + " 根"
       + (layoutStat.linksFail ? " · 接不上 " + layoutStat.linksFail : "")
       + (layoutStat.linksMissing ? " · 节点已不在画布 " + layoutStat.linksMissing : "")
@@ -3210,8 +3312,8 @@ async function render() {
   items.push(new ComfyButton({
     content: (ownSnap ? "↺  " : "    ") + "恢复上次保存的样子",
     tooltip: ownSnap
-      ? `把画布还原成保存那一刻：${ownSnap.nodes?.length || 0} 个节点的参数/旁通/图像，`
-        + "连线（保存时没接的线也断回去）、节点位置与大小一起还原；不改顶栏缩放"
+      ? `把画布还原成保存那一刻：${ownSnap.nodes?.length || 0} 个节点（删掉的补回、新加的清掉），`
+        + "参数/旁通/图像、连线（保存时没接的线也断回去）、节点位置与大小一起还原；不改顶栏缩放"
       : "当前工作流还没有快照：先 Ctrl+S 保存一次。恢复只认本工作流的快照，不会套用别的工作流",
     classList: "accel-switch-item accel-switch-restore-item" + (ownSnap ? " accel-switch-active" : ""),
     action: () => restoreSnapshot(),
