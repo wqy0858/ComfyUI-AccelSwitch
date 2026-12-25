@@ -12,7 +12,10 @@
   4. 工作流内节点自带的覆盖（XB sage 节点 / T8 / ModelAttentionBackend）优先级更高：
      本模块只替换自己注入的覆盖（_accel_switch_owned 标记），不碰节点设置的。
 
-选择持久化到 state.json，重启 ComfyUI 后自动恢复。
+顶栏手动切换的后端选择持久化到 state.json，重启 ComfyUI 后自动恢复；
+启动参数（--use-sage-attention / --use-ck-attention 等）决定「启动默认」，
+只在 state.json 没有记录时使用。打开工作流不会自动切换后端，避免快照里
+记着的旧后端覆盖你的选择。
 工作流设置快照持久化到 user/AccelSwitch/snapshots.json（跟随 ComfyUI 用户目录，
 跨浏览器 / 清缓存都不丢）。
 
@@ -576,11 +579,15 @@ def _register_routes():
     if getattr(routes, "_accel_switch_registered", False):
         return
 
-    @routes.get("/accel_switch")
+    def _route(method, path, handler):
+        """同时注册 /api 前缀（ComfyUI 0.50+ 规范）与无前缀（兼容旧页面缓存）。"""
+        getattr(routes, method)(path)(handler)
+        getattr(routes, method)("/api" + path)(handler)
+
     async def get_state(request):
         return web.json_response(state_payload())
+    _route("get", "/accel_switch", get_state)
 
-    @routes.post("/accel_switch")
     async def set_state(request):
         try:
             data = await request.json()
@@ -591,8 +598,8 @@ def _register_routes():
         if not ok:
             return web.json_response({"error": msg}, status=400)
         return web.json_response({"ok": True, "message": msg, **state_payload()})
+    _route("post", "/accel_switch", set_state)
 
-    @routes.post("/accel_switch_benchmark")
     async def benchmark_state(request):
         try:
             data = await request.json()
@@ -600,12 +607,12 @@ def _register_routes():
             data = {}
         payload, status = _benchmark(data)
         return web.json_response(payload, status=status)
+    _route("post", "/accel_switch_benchmark", benchmark_state)
 
-    @routes.get("/accel_switch_snapshots")
     async def get_snapshots(request):
         return web.json_response({"ok": True, "snapshots": _snapshots_load()})
+    _route("get", "/accel_switch_snapshots", get_snapshots)
 
-    @routes.post("/accel_switch_snapshots")
     async def put_snapshot(request):
         try:
             data = await request.json()
@@ -615,16 +622,16 @@ def _register_routes():
         if not ok:
             return web.json_response({"ok": False, "error": msg}, status=400)
         return web.json_response({"ok": True, "message": msg})
+    _route("post", "/accel_switch_snapshots", put_snapshot)
 
-    @routes.get("/accel_switch_presets")
     async def get_presets(request):
         workflow = request.query.get("workflow")
         if workflow is not None:
             return web.json_response({"ok": True, "workflow": workflow,
                                       "presets": _presets_for(workflow)})
         return web.json_response({"ok": True, "presets": _presets_load_all()})
+    _route("get", "/accel_switch_presets", get_presets)
 
-    @routes.post("/accel_switch_presets")
     async def post_preset(request):
         try:
             data = await request.json()
@@ -645,6 +652,7 @@ def _register_routes():
         return web.json_response({"ok": True, "message": msg,
                                   "workflow": workflow,
                                   "presets": _presets_for(workflow)})
+    _route("post", "/accel_switch_presets", post_preset)
 
     routes._accel_switch_registered = True
 

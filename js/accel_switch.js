@@ -36,9 +36,9 @@
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
 
-const API = "./accel_switch";
-const SNAP_API = "./accel_switch_snapshots";
-const PRESET_API = "./accel_switch_presets";
+const API = "./api/accel_switch";
+const SNAP_API = "./api/accel_switch_snapshots";
+const PRESET_API = "./api/accel_switch_presets";
 const LOG_TAG = "[AccelSwitch]";
 const log = (...a) => console.log(LOG_TAG, ...a);
 const warn = (...a) => console.warn(LOG_TAG, ...a);
@@ -857,21 +857,9 @@ function hookWorkflowSave() {
             warn("迁移参数模板失败:", e.message || e);
           }
         }, 600);
-      } else if (method === "GET") {
-        // 打开工作流时套用它自己的快照：同样只认同一个文件（归一化比较兜路径差异）
-        const snap = snapshots[file]
-          || Object.keys(snapshots).map((f) => snapshots[f]).find((s) => sameWorkflow(s?.file, file));
-        if (snap) {
-          log("打开工作流，自动套用保存时的加速后端:", file);
-          if (snap.backend && snap.backend !== state.current) {
-            try {
-              await choose(snap.backend);
-            } catch (e) {
-              warn("自动套用加速后端失败:", e.message || e);
-            }
-          }
-        }
       }
+      // 打开工作流不再自动切换加速后端：后端只由启动参数（--use-sage-attention 等）
+      // 和顶栏手动选择控制，避免旧快照里记录的后端覆盖启动默认。
     } catch (e) {
       warn("工作流快照处理失败:", e.message || e);
     }
